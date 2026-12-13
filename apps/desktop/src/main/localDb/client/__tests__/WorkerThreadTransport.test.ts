@@ -11,10 +11,11 @@ import {
   type VecStatusEvent,
 } from '../DbTransport.js';
 import { runAsBackgroundDbRpc } from '../rpcAdmission.js';
+import { sampleWorkerMemory } from '../../../process-monitor/worker-memory.js';
 import { WorkerThreadTransport } from '../WorkerThreadTransport.js';
 
 describe('WorkerThreadTransport', () => {
-  it('supports worktree reference reads in the inline worker fallback', async () => {
+  it.each(['file', 'inline'])('reads worktree references alongside empty placeholders through the %s worker', async (worker) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xdt-db-worker-refs-'));
     const drizzleDir = path.join(dir, 'drizzle');
     const dbPath = path.join(dir, 'xdt-inline.db');
@@ -29,20 +30,87 @@ describe('WorkerThreadTransport', () => {
       db.prepare('INSERT INTO sessions (id, status, working_dir, worktree_path, source, remote_host_id) VALUES (?, ?, ?, ?, ?, NULL)')
         .run('session-one', 'archived', 'C:/repo/.cindy-worktrees/one', 'C:/repo/.cindy-worktrees/one', 'desktop');
       db.close();
+      const placeholder = path.join(dir, 'cindy-empty.db');
+      fs.writeFileSync(placeholder, '');
+      const legacy = new Database(path.join(dir, 'xdt-old.db'));
+      try {
+        legacy.exec("CREATE TABLE sessions (id TEXT, status TEXT, working_dir TEXT); INSERT INTO sessions VALUES ('old', 'active', '/old')");
+      } finally { legacy.close(); }
       transport = new WorkerThreadTransport({
-        useInlineWorker: true,
+        ...(worker === 'inline' ? { useInlineWorker: true } : { workerScriptPath: await buildDbWorkerBundle(path.join(dir, 'build')) }),
         dbPath,
         drizzleDir,
         betterSqliteModulePath: require.resolve('better-sqlite3'),
       });
-      await expect(transport.send('worktreeReferences')).resolves.toEqual([{
+      const rows = await transport.send('worktreeReferences');
+      expect(rows).toHaveLength(2);
+      expect(rows).toEqual(expect.arrayContaining([{
         id: 'session-one', status: 'archived', source: 'desktop',
         workingDir: 'C:/repo/.cindy-worktrees/one', worktreePath: 'C:/repo/.cindy-worktrees/one', currentDatabase: true,
-      }]);
+      }, {
+        id: 'old', status: null, source: null, workingDir: '/old', worktreePath: null, currentDatabase: false,
+      }]));
+      expect(fs.statSync(placeholder).size).toBe(0);
+      fs.writeFileSync(placeholder + '-wal', '');
+      await expect(transport.send('worktreeReferences')).rejects.toThrow('cannot verify empty task database');
+      fs.unlinkSync(placeholder + '-wal');
+      fs.writeFileSync(placeholder, 'unrecognized database contents');
+      await expect(transport.send('worktreeReferences')).rejects.toThrow(/not a database/i);
     } finally {
       if (transport) await transport.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it.each(['file', 'inline'])('commits an admitted history-writer rewind through the %s worker', async (worker) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'xdt-db-worker-rewind-'));
+    const transport = new WorkerThreadTransport({
+      ...(worker === 'inline' ? { useInlineWorker: true } : { workerScriptPath: await buildDbWorkerBundle(path.join(dir, 'build')) }),
+      betterSqliteModulePath: require.resolve('better-sqlite3'),
+    });
+    try {
+      await transport.send('exec', { sql: `CREATE TABLE sessions (id TEXT PRIMARY KEY, cleared_at INTEGER, user_send_at INTEGER,
+        updated_at INTEGER, context_tokens INTEGER, context_window INTEGER, codex_plan_json TEXT, list_preview TEXT, list_preview_role TEXT)` });
+      await transport.send('exec', { sql: `CREATE TABLE messages (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, session_id TEXT NOT NULL,
+        role TEXT NOT NULL, content TEXT NOT NULL, tool_use_id TEXT, agent_meta TEXT, agent_kind TEXT, created_at INTEGER NOT NULL, rewind_at INTEGER)` });
+      await transport.send('exec', { sql: "INSERT INTO sessions (id) VALUES ('s')" });
+      await transport.send('exec', { sql: `INSERT INTO messages (id, client_id, session_id, role, content, created_at)
+        VALUES ('q', 'q', 's', 'user', '"question"', 1), ('a', 'a', 's', 'assistant', '"answer"', 2)` });
+      const call = { name: 'rewind.commit', args: { sessionId: 's', targetMessageId: 'q', targetClientId: 'q', targetCreatedAt: 1,
+        expectedClearedAt: null, requireHistoryWriter: true, now: 10 } };
+      await expect(transport.send('tx', call)).rejects.toThrow('History writer is unavailable');
+      await expect(transport.send('tx', call, undefined, () => {})).resolves.toEqual(['q', 'a']);
+      await expect(transport.send('query', { sql: 'SELECT id FROM messages WHERE rewind_at = 10 ORDER BY id' }))
+        .resolves.toEqual([{ id: 'a' }, { id: 'q' }]);
+    } finally {
+      await transport.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('samples live worker and RPC pressure without extra database calls or retaining reply contents', async () => {
+    const transport = new WorkerThreadTransport({ useInlineWorker: true, maxInFlightRpcs: 1 });
+    try {
+      const buffer = new ArrayBuffer(12);
+      const reads = Promise.all([
+        transport.send('echoTransfer', { buffer }, [buffer]),
+        transport.send('query', { sql: "SELECT 'sensitive' UNION ALL SELECT 'private'" }),
+      ]);
+      const first = sampleWorkerMemory();
+      await reads;
+      const before = await first;
+      expect(before).toMatchObject({ dbWorkers: 1, dbRpcInFlight: 1, dbRpcQueued: 1, dbRpcWindowTransferredBytes: 12 });
+      const after = await sampleWorkerMemory();
+      expect(after).toMatchObject({
+        dbWorkers: 1, dbRpcInFlight: 0, dbRpcQueued: 0, dbRpcWindowReplies: 2,
+        dbRpcWindowQueryRows: 2, dbRpcWindowTransferredBytes: 0,
+      });
+      expect(JSON.stringify(after)).not.toContain('sensitive');
+      expect(await sampleWorkerMemory()).toMatchObject({ dbRpcWindowQueryRows: 0, dbRpcWindowReplies: 0 });
+    } finally {
+      await transport.close();
+    }
+    expect((await sampleWorkerMemory()).trackedWorkers).toBe(0);
   });
 
   it('round-trips RPC messages', async () => {
@@ -117,14 +185,31 @@ describe('WorkerThreadTransport', () => {
     }
   });
 
+  it('rejects a revoked queued write before posting it to the worker', async () => {
+    const transport = new WorkerThreadTransport({ useInlineWorker: true, maxInFlightRpcs: 1 });
+    try {
+      await transport.send('exec', { sql: 'CREATE TABLE labels (name TEXT NOT NULL)' });
+      const active = transport.send('query', { sql: 'SELECT 1' });
+      let enabled = true;
+      const revoked = new Error('Plugin disabled');
+      const result = transport.send('exec', { sql: "INSERT INTO labels VALUES ('Queued')" }, undefined, () => {
+        if (!enabled) throw revoked;
+      }).then(() => null, error => error);
+      enabled = false;
+      await active;
+      const error = await result;
+      const rows = await transport.send('query', { sql: 'SELECT name FROM labels' });
+      expect({ error, rows }).toEqual({ error: revoked, rows: [] });
+    } finally {
+      await transport.close();
+    }
+  });
+
   it('counts queue wait against the RPC timeout budget and correlates late replies', async () => {
     const transport = new WorkerThreadTransport({
       useInlineWorker: true,
       maxInFlightRpcs: 1,
       maxQueuedRpcs: 1,
-      // Leave enough startup/scheduling headroom for Windows worker threads;
-      // the assertion below still verifies that queue wait consumes the
-      // request's total budget.
       rpcTimeoutMs: 500,
     });
     const diagnostics: unknown[] = [];
@@ -142,8 +227,6 @@ describe('WorkerThreadTransport', () => {
         message: expect.stringMatching(/RPC timeout: op="sleep" id=\d+/),
       });
       expect(Date.now() - startedAt).toBeLessThan(700);
-      // #12828: an already-posted, late response used to lose its timing
-      // when this same budget check removed the pending request.
       const id = Number((failure as Error).message.match(/id=(\d+)/)?.[1]);
       expect(diagnostics).toContainEqual(expect.objectContaining({
         event: 'rpc.timeout', id, queueMs: expect.any(Number), workerTiming: 'unknown',
