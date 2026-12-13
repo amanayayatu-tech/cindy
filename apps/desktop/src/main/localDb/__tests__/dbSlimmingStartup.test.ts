@@ -191,7 +191,7 @@ describe('runPendingDbSlimmingAtStartup', () => {
       result: {
         status: 'failed',
         reason: 'database-in-use',
-        originalDatabaseRestored: true,
+        originalDatabaseRestored: false,
       },
     });
     expect(readDbSlimmingRequest(tmpDir)).toBeNull();
@@ -240,12 +240,12 @@ describe('runPendingDbSlimmingAtStartup', () => {
     const pending = request();
     writeDbSlimmingRequest(tmpDir, pending);
     const resultPathPrefix = `${path.join(tmpDir, 'db-slimming-result.json')}.`;
-    const originalWriteFileSync = fs.writeFileSync.bind(fs);
-    vi.spyOn(fs, 'writeFileSync').mockImplementation((candidate, data, options) => {
+    const originalOpenSync = fs.openSync.bind(fs);
+    vi.spyOn(fs, 'openSync').mockImplementation((candidate, flags, mode) => {
       if (String(candidate).startsWith(resultPathPrefix)) {
         throw Object.assign(new Error('result marker is unavailable'), { code: 'EACCES' });
       }
-      return originalWriteFileSync(candidate, data, options);
+      return originalOpenSync(candidate, flags, mode);
     });
     const runMaintenance = vi.fn();
 
@@ -358,7 +358,7 @@ describe('runPendingDbSlimmingAtStartup', () => {
       result: {
         status: 'failed',
         reason: 'cleanup-failed',
-        originalDatabaseRestored: true,
+        originalDatabaseRestored: false,
       },
     });
     expect(readDbSlimmingRequest(tmpDir)).toBeNull();
@@ -392,7 +392,7 @@ describe('runPendingDbSlimmingAtStartup', () => {
       result: {
         status: 'failed',
         reason: 'cleanup-failed',
-        originalDatabaseRestored: true,
+        originalDatabaseRestored: false,
       },
     });
     expect(readDbSlimmingRequest(tmpDir)).toBeNull();

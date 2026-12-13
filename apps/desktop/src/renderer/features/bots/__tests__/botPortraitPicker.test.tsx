@@ -211,8 +211,6 @@ it('releases preparation after a gallery decode failure', async () => {
   expect(onChange).not.toHaveBeenCalled();
 });
 
-// Unit: the production picker must gate uploaded bytes on crop confirmation.
-// Gallery tests did not cover this boundary; minimal input is one non-square PNG.
 const cropIO = vi.hoisted(() => ({ load: vi.fn(), export: vi.fn() }));
 vi.mock('@/components/settings/avatarCropImage', () => ({
   loadAvatarSource: cropIO.load,
@@ -321,5 +319,18 @@ describe('custom portrait crop confirmation', () => {
     );
     expect(closeBitmap).toHaveBeenCalledOnce();
     expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('selects the built-in minimalist black cat live avatar radio and renders live preview', () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<BotPortraitPicker allowLiveAvatar onChange={onChange} />);
+    fireEvent.click(screen.getByRole('button', { name: 'bots.profile.changeAvatar' }));
+    const radio = screen.getByRole('radio');
+    expect(radio.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(radio);
+    expect(onChange).toHaveBeenCalledWith('cindy://avatar/live/blackcat');
+
+    rerender(<BotPortraitPicker allowLiveAvatar value="cindy://avatar/live/blackcat" onChange={onChange} />);
+    expect(screen.getByTestId('portrait-picker-live-cat')).not.toBeNull();
   });
 });

@@ -6,7 +6,6 @@ import { CURRENT_CINDY_REGION } from '../../shared/brandRegion.js';
 const shareId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{32}$/.test(value);
 const inviteToken = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 
-/** Only the installed edition's configured origin is a request target. */
 export function chatInviteShareBase(): string {
   try {
     const url = new URL(getBuildClientEndpoint('shareBaseUrl'));
@@ -16,8 +15,7 @@ export function chatInviteShareBase(): string {
   } catch { throw new Error('CHAT_ENDPOINT_UNAVAILABLE'); }
 }
 
-/** Capture the account once, including across refresh/retry; no input or response logging. */
-function requestFor(authenticated: boolean) {
+function requestFor(authenticated: boolean, assertCurrent?: () => void) {
   const base = chatInviteShareBase();
   const session = authManager.getAuthState();
   const realm = authManager.getActiveAuthRealm();
@@ -27,6 +25,7 @@ function requestFor(authenticated: boolean) {
   };
   return async (path: string, body?: Record<string, unknown>) => {
     for (let attempt = 0; attempt < 2; attempt++) {
+      assertCurrent?.();
       if (!current()) throw new Error('OWNER_CHANGED');
       const accessToken = authenticated ? authManager.getAccessToken() : null;
       if (authenticated && !accessToken) throw new Error('AUTH_REQUIRED');
@@ -47,6 +46,7 @@ function requestFor(authenticated: boolean) {
         } finally { await reader.cancel(); }
         value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       } catch { throw new Error(current() ? 'REQUEST_FAILED' : 'OWNER_CHANGED'); }
+      assertCurrent?.();
       if (!current()) throw new Error('OWNER_CHANGED');
       if (response.status === 401 && authenticated && attempt === 0 && (value?.error as { code?: string })?.code === 'TOKEN_EXPIRED') {
         if (await authManager.refresh() && current()) continue;
@@ -59,33 +59,33 @@ function requestFor(authenticated: boolean) {
   };
 }
 
-export async function createChatInviteShare(groupId: string, token: string, actorId: string): Promise<string> {
+export async function createChatInviteShare(groupId: string, token: string, actorId: string, assertCurrent?: () => void): Promise<string> {
   const base = chatInviteShareBase();
   const region = CURRENT_CINDY_REGION === 'global' ? 'global' : 'cn';
-  const result = await requestFor(true)('/api/shares', { kind: 'chat-invite', reference: groupId, token, actorId, region,
+  const result = await requestFor(true, assertCurrent)('/api/shares', { kind: 'chat-invite', reference: groupId, token, actorId, region,
     lang: region === 'cn' ? 'zh-CN' : 'en', includeAttribution: true });
   if (result.schemaVersion !== 1 || result.kind !== 'chat-invite' || result.includeAttribution !== true || !shareId(result.shareId) ||
     result.url !== `${base}/chat-invite/${result.shareId}`) throw new Error('CHAT_RESPONSE_INVALID');
   return result.url as string;
 }
 
-export async function resolveChatInviteShare(id: string): Promise<string> {
+export async function resolveChatInviteShare(id: string, assertCurrent?: () => void): Promise<string> {
   if (!shareId(id)) throw new Error('INVALID_INPUT');
-  const value = await requestFor(false)(`/api/chat-invites/${id}/token`);
+  const value = await requestFor(false, assertCurrent)(`/api/chat-invites/${id}/token`);
   if (!inviteToken(value.token)) throw new Error('CHAT_RESPONSE_INVALID');
   return value.token;
 }
 
-/** Chat revocation has already succeeded. Retry the projection once without undoing it. */
-export async function notifyChatInviteRevoked(id: string): Promise<void> {
+export async function notifyChatInviteRevoked(id: string, assertCurrent?: () => void): Promise<void> {
   if (!shareId(id)) return;
   try {
-    const request = requestFor(true);
+    const request = requestFor(true, assertCurrent);
     for (let attempt = 0; attempt < 2; attempt++) {
+      assertCurrent?.();
       try {
         const value = await request(`/api/chat-invites/${id}/revoked`, {});
         if (value.revoked === true) return;
-      } catch { /* A failed notification does not undo the authoritative revocation. */ }
+      } catch { }
     }
-  } catch { /* An unavailable share endpoint does not undo revocation either. */ }
+  } catch { }
 }
