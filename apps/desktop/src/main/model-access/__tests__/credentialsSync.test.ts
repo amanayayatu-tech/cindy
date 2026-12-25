@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   createCredentialsSync,
@@ -366,6 +366,106 @@ describe('credentialsSync', () => {
 
     h.sync.handleAuthChange({ isAuthenticated: true });
     await vi.waitFor(() => {
+      expect(h.sync.getStatus().state).toBe('ok');
+    });
+  });
+
+  describe('recoverFromFailure', () => {
+    const MINUTE = 60_000;
+    const credentials = { endpoint: 'https://laxa.test.invalid', apiKey: 'sk-u1' };
+    const login = (userId: string) => ({ isAuthenticated: true, userId, realm: 'global' as const });
+    const flush = () => vi.advanceTimersByTimeAsync(0);
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function failedLogin(error: Error, overrides: Partial<CredentialsSyncDeps> = {}) {
+      const h = makeHarness(overrides);
+      h.fetchMock.mockRejectedValue(error);
+      h.sync.handleAuthChange(login('user-a'));
+      await flush();
+      expect(h.sync.getStatus()).toMatchObject({ state: 'failed', errorCode: 'SYNC_FAILED' });
+      h.fetchMock.mockClear();
+      return h;
+    }
+
+    it('retries once per interval and recovers when the service is back', async () => {
+      const h = await failedLogin(serverError('GATEWAY_ERROR', 502));
+      h.sync.recoverFromFailure(MINUTE);
+      expect(h.fetchMock).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(MINUTE);
+      h.sync.recoverFromFailure(MINUTE);
+      h.sync.recoverFromFailure(MINUTE);
+      await flush();
+      expect(h.fetchMock).toHaveBeenCalledTimes(3);
+      h.sync.recoverFromFailure(MINUTE);
+      expect(h.fetchMock).toHaveBeenCalledTimes(3);
+
+      vi.advanceTimersByTime(MINUTE);
+      h.fetchMock.mockResolvedValue(credentials);
+      h.sync.recoverFromFailure(MINUTE);
+      await flush();
+      expect(h.sync.getStatus().state).toBe('ok');
+      vi.advanceTimersByTime(MINUTE);
+      h.sync.recoverFromFailure(MINUTE);
+      expect(h.fetchMock).toHaveBeenCalledTimes(4);
+    });
+
+    it('waits as long as the server asks', async () => {
+      const retryAt = Date.now() + 5 * MINUTE;
+      const h = makeHarness();
+      h.fetchMock.mockRejectedValue(Object.assign(serverError('RATE_LIMITED', 429), { retryAt }));
+      h.sync.handleAuthChange(login('user-a'));
+      await flush();
+      expect(h.sync.getStatus().state).toBe('failed');
+      vi.advanceTimersByTime(4 * MINUTE);
+      h.sync.recoverFromFailure(MINUTE);
+      await flush();
+      expect(h.fetchMock).toHaveBeenCalledTimes(1);
+      vi.advanceTimersByTime(MINUTE);
+      h.sync.recoverFromFailure(MINUTE);
+      expect(h.fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['UNAUTHORIZED', 401, 0],
+      ['ACCOUNT_UNAVAILABLE', 401, 0],
+      ['PAYMENT_REQUIRED', 402, 0],
+      ['NETWORK_ERROR', 0, 1],
+      ['EMPTY_RESPONSE', 200, 1],
+    ])('retries only failures that can go away: %s (%i)', async (code, statusCode, calls) => {
+      const h = await failedLogin(serverError(code, statusCode));
+      vi.advanceTimersByTime(MINUTE);
+      h.sync.recoverFromFailure(MINUTE);
+      expect(h.fetchMock).toHaveBeenCalledTimes(calls);
+    });
+
+    it('does nothing after sign-out or once a key was entered by hand', async () => {
+      const h = await failedLogin(serverError('GATEWAY_ERROR', 502));
+      vi.advanceTimersByTime(MINUTE);
+      h.sync.noteManualKeySaved();
+      h.sync.recoverFromFailure(MINUTE);
+      h.sync.handleAuthChange({ isAuthenticated: false });
+      h.sync.recoverFromFailure(MINUTE);
+      expect(h.fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('drops the old account result when the account changes during recovery', async () => {
+      const h = await failedLogin(serverError('GATEWAY_ERROR', 502));
+      vi.advanceTimersByTime(MINUTE);
+      let finish!: (value: CredentialsPayload) => void;
+      h.fetchMock.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+      h.fetchMock.mockResolvedValue({ ...credentials, apiKey: 'sk-b' });
+      h.sync.recoverFromFailure(MINUTE);
+      h.sync.handleAuthChange(login('user-b'));
+      finish({ ...credentials, apiKey: 'sk-a' });
+      await flush();
+      expect(h.written).toEqual(['sk-b']);
       expect(h.sync.getStatus().state).toBe('ok');
     });
   });

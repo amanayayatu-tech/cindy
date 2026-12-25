@@ -7,6 +7,12 @@ import type { ModelAccessCredentialsStore } from './credentialsStore.js';
 export interface CredentialsFetchError {
   code: string;
   statusCode: number;
+  retryAt?: number;
+}
+
+interface TransientFailure {
+  recoverable: boolean;
+  retryAt: number;
 }
 
 function asFetchError(err: unknown): CredentialsFetchError {
@@ -37,6 +43,11 @@ export function isValidCredentialsPayload(p: unknown): p is CredentialsPayload {
   } catch {
     return false;
   }
+}
+
+function isRecoverable({ code, statusCode }: CredentialsFetchError): boolean {
+  return code !== 'ACCOUNT_UNAVAILABLE'
+    && (statusCode < 400 || statusCode === 408 || statusCode === 429 || statusCode >= 500);
 }
 
 interface CredentialsOperationFence {
@@ -73,6 +84,7 @@ export interface CredentialsSync {
   getStatus(): ModelAccessStatus;
   sync(): Promise<ModelAccessStatus>;
   retry(): Promise<ModelAccessStatus>;
+  recoverFromFailure(minIntervalMs: number): void;
   resyncAfterKeyRejection(): Promise<ModelAccessStatus>;
   resumeDeferredSync(silent: boolean): Promise<ModelAccessStatus>;
   handleProviderAccessChange(): void;
@@ -108,6 +120,7 @@ export function createCredentialsSync(deps: CredentialsSyncDeps): CredentialsSyn
   let inflightEpoch = -1;
   let currentUserId: string | null = null;
   let currentRealm: AuthRegion | null = null;
+  let recoverableFailure: { at: number; retryAt: number } | null = null;
 
   const isProviderEnabled = () => deps.isProviderEnabled?.() !== false;
 
@@ -133,6 +146,7 @@ export function createCredentialsSync(deps: CredentialsSyncDeps): CredentialsSyn
 
   function setStatus(state: ModelAccessStatus['state'], errorCode?: string): ModelAccessStatus {
     status = snapshot(state, errorCode);
+    recoverableFailure = null;
     deps.onStatusChange(status);
     return status;
   }
@@ -150,7 +164,7 @@ export function createCredentialsSync(deps: CredentialsSyncDeps): CredentialsSyn
     myEpoch: number,
     mode: SyncMode,
     isAdmitted: () => boolean,
-  ): Promise<ModelAccessStatus | 'retryable' | 'stale'> {
+  ): Promise<ModelAccessStatus | TransientFailure | 'stale'> {
     let payload: CredentialsPayload;
     try {
       payload = await deps.fetchCredentials();
@@ -166,12 +180,12 @@ export function createCredentialsSync(deps: CredentialsSyncDeps): CredentialsSyn
         return setStatusIfFresh(myEpoch, 'unsupported');
       }
       deps.log?.warn(`model-access credentials fetch failed: ${e.code} (${e.statusCode})`);
-      return 'retryable';
+      return { recoverable: isRecoverable(e), retryAt: e.retryAt ?? 0 };
     }
     if (!canContinueSync(myEpoch, isAdmitted)) return 'stale';
     if (!isValidCredentialsPayload(payload)) {
       deps.log?.warn('model-access credentials response invalid (empty key / bad endpoint), kept local');
-      return 'retryable';
+      return { recoverable: true, retryAt: 0 };
     }
     return applyPayload(payload, myEpoch, mode, isAdmitted);
   }
@@ -209,16 +223,19 @@ export function createCredentialsSync(deps: CredentialsSyncDeps): CredentialsSyn
       if (!canContinueSync(myEpoch, isAdmitted)) return status;
       const result = await attemptOnce(myEpoch, mode, isAdmitted);
       if (result === 'stale' || myEpoch !== epoch) return status;
-      if (result !== 'retryable') return result;
+      if ('state' in result) return result;
       if (!isAdmitted()) return status;
-      if (attempt >= retryDelays.length) {
+      const serverWaitMs = result.retryAt - Date.now();
+      if (attempt >= retryDelays.length || serverWaitMs > Math.max(...retryDelays)) {
         if (mode.silent) {
           deps.log?.warn('model-access re-sync after key rejection failed, keeping current status');
           return status;
         }
-        return setStatusIfFresh(myEpoch, 'failed', 'SYNC_FAILED');
+        const failed = setStatus('failed', 'SYNC_FAILED');
+        if (result.recoverable) recoverableFailure = { at: Date.now(), retryAt: result.retryAt };
+        return failed;
       }
-      await sleep(retryDelays[attempt]);
+      await sleep(Math.max(retryDelays[attempt], serverWaitMs));
       if (myEpoch !== epoch) return status;
     }
   }
@@ -308,6 +325,12 @@ export function createCredentialsSync(deps: CredentialsSyncDeps): CredentialsSyn
 
     retry() {
       return startSync();
+    },
+
+    recoverFromFailure(minIntervalMs) {
+      if (!recoverableFailure || currentUserId === null || deps.store.getSource() === 'manual') return;
+      if (Date.now() < Math.max(recoverableFailure.at + minIntervalMs, recoverableFailure.retryAt)) return;
+      void startSync().catch(() => undefined);
     },
 
     resyncAfterKeyRejection() {
