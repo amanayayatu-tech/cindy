@@ -11,6 +11,8 @@ import type { WechatMediaRef, WechatUploadSource } from "./types.js";
 
 export const WECHAT_MEDIA_MAX_BYTES = 5 * 1024 * 1024;
 const WECHAT_MEDIA_CIPHERTEXT_MAX_BYTES = WECHAT_MEDIA_MAX_BYTES + 16;
+const WECHAT_MEDIA_IDLE_TIMEOUT_MS = 30_000;
+const WECHAT_MEDIA_TOTAL_TIMEOUT_MS = 180_000;
 const CDN_FALLBACK_ORIGIN = "https://novac2c.cdn.weixin.qq.com";
 
 function isTencentMediaUrl(url: URL): boolean {
@@ -90,6 +92,8 @@ function parseAesKey(ref: WechatMediaRef): Buffer {
 async function readBoundedBytes(
   response: Response,
   maxBytes: number,
+  aborted: Promise<never>,
+  onChunk: () => void,
 ): Promise<Uint8Array> {
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
@@ -105,11 +109,11 @@ async function readBoundedBytes(
   let total = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), aborted]);
       if (done) break;
+      onChunk();
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel();
         throw new WechatIlinkError(
           "BAD_RESPONSE",
           "iLink media exceeded the size limit.",
@@ -124,26 +128,100 @@ async function readBoundedBytes(
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)));
 }
 
+function mediaTimeoutError(message: string): WechatIlinkError {
+  return new WechatIlinkError("TIMEOUT", message, true);
+}
+
+async function fetchEncryptedMedia(
+  url: URL,
+  fetchImpl: FetchLike,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const aborted = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener(
+      "abort",
+      () => reject(controller.signal.reason),
+      { once: true },
+    );
+  });
+  aborted.catch(() => undefined);
+  const abortFromCaller = () => controller.abort(signal.reason);
+  signal.addEventListener("abort", abortFromCaller, { once: true });
+  const totalTimer = setTimeout(
+    () =>
+      controller.abort(
+        mediaTimeoutError("iLink media download exceeded its time limit."),
+      ),
+    WECHAT_MEDIA_TOTAL_TIMEOUT_MS,
+  );
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const resetIdleTimer = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(
+      () =>
+        controller.abort(
+          mediaTimeoutError("iLink media download stopped receiving data."),
+        ),
+      WECHAT_MEDIA_IDLE_TIMEOUT_MS,
+    );
+  };
+  let request: Promise<Response> | undefined;
+  try {
+    resetIdleTimer();
+    request = fetchImpl(url, {
+      method: "GET",
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    const response = await Promise.race([request, aborted]);
+    resetIdleTimer();
+    if (!response.ok || response.status < 200 || response.status >= 300) {
+      throw new WechatIlinkError(
+        "HTTP_ERROR",
+        `iLink media download failed with HTTP ${response.status}.`,
+        isRetryableHttpStatus(response.status),
+      );
+    }
+    const encrypted = await readBoundedBytes(
+      response,
+      WECHAT_MEDIA_CIPHERTEXT_MAX_BYTES,
+      aborted,
+      resetIdleTimer,
+    );
+    controller.signal.throwIfAborted();
+    return encrypted;
+  } catch (error) {
+    const failure = signal.aborted
+      ? signal.reason
+      : controller.signal.aborted
+        ? controller.signal.reason
+        : error;
+    void request
+      ?.then((response) => {
+        const cancelled = response.body?.cancel(failure);
+        controller.abort(failure);
+        return cancelled;
+      })
+      .catch(() => undefined);
+    throw failure;
+  } finally {
+    clearTimeout(totalTimer);
+    clearTimeout(idleTimer);
+    signal.removeEventListener("abort", abortFromCaller);
+  }
+}
+
 export async function downloadWechatMedia(
   ref: WechatMediaRef,
   fetchImpl: FetchLike,
   signal: AbortSignal,
 ): Promise<Uint8Array> {
-  const response = await fetchImpl(downloadUrlFor(ref), {
-    method: "GET",
-    redirect: "manual",
+  const encrypted = await fetchEncryptedMedia(
+    downloadUrlFor(ref),
+    fetchImpl,
     signal,
-  });
-  if (!response.ok || response.status < 200 || response.status >= 300) {
-    throw new WechatIlinkError(
-      "HTTP_ERROR",
-      `iLink media download failed with HTTP ${response.status}.`,
-      isRetryableHttpStatus(response.status),
-    );
-  }
-  const encrypted = await readBoundedBytes(
-    response,
-    WECHAT_MEDIA_CIPHERTEXT_MAX_BYTES,
   );
   let plaintext: Uint8Array;
   try {
