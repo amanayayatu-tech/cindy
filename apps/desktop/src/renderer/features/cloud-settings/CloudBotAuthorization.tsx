@@ -11,6 +11,7 @@ import {
   personalBotChannels,
   type PersonalBotChannel,
 } from './CloudPersonalBotSettings';
+import type { ManagementItem } from '../../../shared/settingsManagement';
 import type { ImDefaultSettingsSummary } from '@/components/settings/ImDefaultSettingsSection';
 import { ImBotSettingsFrame, ImBotGroupSection } from '@/components/settings/ImBotSettingsLayout';
 import {
@@ -38,6 +39,9 @@ import {
   useCloudImTarget,
 } from './CloudImNative';
 
+const credentialFormShape = (form: ManagementItem['actions'][number] | undefined) =>
+  form ? JSON.stringify([form.intent, form.fields.map(({ name, kind }) => [name, kind])]) : 'no-form';
+
 export function CloudBotAuthorization(
   props: CloudAuthorizationProps & {
     deviceId: string;
@@ -64,6 +68,9 @@ export function CloudBotAuthorization(
     settling,
     checking,
   } = useCloudAuthorization(props, 'bots');
+  const [draftScope, setDraftScope] = useState({ client: props.client, revision: 0 });
+  if (draftScope.client !== props.client)
+    setDraftScope({ client: props.client, revision: draftScope.revision + 1 });
   const [expanded, setExpanded] = useState<Record<string, string | null>>({});
   const [wecomWebhook, setWecomWebhook] = useState('');
   const wecomEditing =
@@ -231,7 +238,14 @@ export function CloudBotAuthorization(
               ) {
                 return (
                   <CloudPersonalBotSettings
-                    key={`${item.id}:${form?.id ?? 'no-form'}:${props.online}:${props.active}`}
+                    key={JSON.stringify([
+                      item.id,
+                      props.deviceId,
+                      draftScope.revision,
+                      credentialFormShape(form),
+                      props.online,
+                      props.active,
+                    ])}
                     item={item}
                     channel={channel}
                     deviceId={props.deviceId}

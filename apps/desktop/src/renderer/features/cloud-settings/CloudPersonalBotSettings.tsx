@@ -92,6 +92,7 @@ export function CloudPersonalBotSettings({
   const [values, setValues] = useState<Record<string, string>>({});
   const [remote, setRemote] = useState<RemoteStatus | null>(null);
   const [togglingOnline, setTogglingOnline] = useState(false);
+  const form = item.actions.find((a) => a.intent === 'connect' && a.fields.length > 0);
   const statusCall = channel === 'wechat' ? null : statusCalls[channel];
   useEffect(() => {
     if (!readStatus || !statusCall || !expanded) return;
@@ -102,12 +103,11 @@ export function CloudPersonalBotSettings({
     return () => {
       current = false;
     };
-  }, [readStatus, statusCall, expanded, item.status]);
+  }, [readStatus, statusCall, expanded, item.status, form?.id]);
   const validationError = null;
   useEffect(() => {
     if (!expanded) setValues({});
   }, [expanded]);
-  const form = item.actions.find((a) => a.intent === 'connect' && a.fields.length > 0);
   const reconnectAction = item.actions.find((a) => a.intent === 'reconnect');
   const disconnectAction = item.actions.find((a) => a.intent === 'disconnect');
   const authorizeAction = item.actions.find((a) => a.intent === 'authorize');
