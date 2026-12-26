@@ -8,11 +8,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const home = vi.hoisted(() => ({ value: '' }));
 const task = vi.hoisted(() => ({ owner: 'owner-a', pending: false, refresh: vi.fn() }));
+const log = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn() }));
 vi.mock('node:os', async (original) => {
   const actual = await original<typeof import('node:os')>();
   return { ...actual, default: { ...actual, homedir: () => home.value } };
 });
-vi.mock('../../logger', () => ({ createLogger: () => ({ info() {}, warn() {} }) }));
+vi.mock('../../logger', () => ({ createLogger: () => log }));
 vi.mock('../../appSessionState', () => ({ activeOwnerScopeKey: () => task.owner, isAppSessionBoundaryPending: () => task.pending }));
 vi.mock('../../app-settings/preferences', () => ({ manageAppPreferences: task.refresh }));
 
@@ -34,6 +35,8 @@ beforeEach(() => {
   task.owner = 'owner-a';
   task.pending = false;
   task.refresh.mockReset().mockResolvedValue({ value: { theme: 'system', themeFamily: 'cindy' } });
+  log.info.mockReset();
+  log.warn.mockReset();
 });
 
 describe('theme imports from a Cindy task', () => {
@@ -437,6 +440,7 @@ describe('theme package installation and loading', () => {
     expect(restored.themes).toEqual(before.themes.map(theme => ({ ...theme, brandRevisions: expect.any(Object) })));
     expect(fs.readFileSync(path.join(packagesDir(), 'installed.json'))).toEqual(index);
     expect(installedEntries(inspected.packageSha256)).toEqual([inspected.packageSha256]);
+    expect(log.warn).not.toHaveBeenCalled();
   });
 
   it.each(['assets/icon.png', 'assets', 'extra', '.'])('refuses to repair a damaged package whose %s is a link', async (linked) => {
@@ -498,5 +502,63 @@ describe('theme package installation and loading', () => {
     await expect(installThemePackage(inspected, dir)).rejects.toMatchObject({ code: 'EMFILE' });
     expect(fs.existsSync(path.join(target, 'assets/icon.png'))).toBe(false);
     expect(installedEntries(inspected.packageSha256)).toEqual([inspected.packageSha256]);
+  });
+
+  it('logs a controlled warning and still restores when damaged quarantine cleanup fails', async () => {
+    const dir = getLocalThemesDir();
+    const inspected = await packageFile();
+    await installThemePackage(inspected, dir);
+    const target = path.join(packagesDir(), inspected.packageSha256);
+
+    fs.unlinkSync(path.join(target, 'assets/icon.png'));
+    expect(await installThemePackage(inspected, dir)).toEqual(['Mist']);
+    expect(log.warn).not.toHaveBeenCalled();
+
+    fs.unlinkSync(path.join(target, 'assets/icon.png'));
+    const fakePath = '/fake/user/home/.cindy/themes/.packages/.damaged-leak';
+    const originalRm = fs.promises.rm.bind(fs.promises);
+    let rmCalls = 0;
+    const rmSpy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (targetPath, options) => {
+      if (path.basename(String(targetPath)).startsWith('.damaged-')) {
+        rmCalls += 1;
+        if (rmCalls === 1) {
+          throw Object.assign(new Error(`EBUSY: resource busy or locked, rmdir '${fakePath}'`), { code: 'EBUSY' });
+        }
+        throw Object.assign(new Error(`Failed removing '${fakePath}' for ${inspected.packageSha256}`), { code: 'bad/code' });
+      }
+      return originalRm(targetPath, options);
+    });
+
+    expect(await installThemePackage(inspected, dir)).toEqual(['Mist']);
+    const loaded = loadLocalThemesSync();
+    expect(loaded.diagnostics).toEqual([]);
+    expect(loaded.themes).toHaveLength(2);
+    expect(fs.readFileSync(path.join(target, 'assets/icon.png'))).toEqual(icon);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    const [firstCall] = log.warn.mock.calls;
+    expect(firstCall).toHaveLength(1);
+    const firstMessage = String(firstCall[0]);
+    expect(firstMessage).toContain('stage=quarantine-cleanup');
+    expect(firstMessage).toContain('code=EBUSY');
+    expect(firstMessage).not.toContain(fakePath);
+    expect(firstMessage).not.toContain('.damaged-');
+    expect(firstMessage).not.toContain(root);
+    expect(firstMessage).not.toContain(dir);
+    expect(firstMessage).not.toContain(inspected.packageSha256);
+    expect(firstMessage).not.toContain('Mist');
+
+    log.warn.mockClear();
+    fs.unlinkSync(path.join(target, 'assets/icon.png'));
+    expect(await installThemePackage(inspected, dir)).toEqual(['Mist']);
+    expect(log.warn).toHaveBeenCalledTimes(1);
+    const [secondCall] = log.warn.mock.calls;
+    expect(secondCall).toHaveLength(1);
+    const secondMessage = String(secondCall[0]);
+    expect(secondMessage).toContain('stage=quarantine-cleanup');
+    expect(secondMessage).toContain('code=UNKNOWN');
+    expect(secondMessage).not.toContain('bad/code');
+    expect(secondMessage).not.toContain(fakePath);
+    expect(secondMessage).not.toContain(inspected.packageSha256);
+    rmSpy.mockRestore();
   });
 });

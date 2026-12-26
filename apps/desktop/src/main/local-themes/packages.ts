@@ -10,7 +10,16 @@ import { APPEARANCE_RESOURCE_MAX_BYTES, inspectAppearanceResource, prepareAppear
 import { CINDY_MANIFEST_MAX_BYTES, readCindyZipEntry, type InspectedCindyFile } from '../cindy-files/cindyFilesCore';
 import { atomicWriteFileSync, renameSyncWithRetry } from '../utils/atomicWriteFile';
 import { withCrossProcessLock } from '../device-link/crossProcessLock';
+import { createLogger } from '../logger';
 import { isRealPathWithinRoot, readBoundedFileNoFollow, readBoundedFileNoFollowSync } from '../utils/readBoundedFile';
+
+const log = createLogger('local-themes/packages');
+const SAFE_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{0,31}$/;
+
+function safeErrorCode(error: unknown): string {
+  const code = error && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
+  return typeof code === 'string' && SAFE_ERROR_CODE_RE.test(code) ? code : 'UNKNOWN';
+}
 
 const PACKAGES_DIR = '.packages';
 const INSTALL_INDEX = 'installed.json';
@@ -316,7 +325,9 @@ export async function installThemePackage(
           renameSyncWithRetry(quarantine, target, true);
           throw error;
         }
-        await fs.promises.rm(quarantine, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }).catch(() => undefined);
+        await fs.promises.rm(quarantine, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }).catch((error: unknown) => {
+          log.warn(`Damaged theme package cleanup failed stage=quarantine-cleanup code=${safeErrorCode(error)}`);
+        });
       } else {
         try { fs.renameSync(stage.root, target); }
         catch (error) {
