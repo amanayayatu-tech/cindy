@@ -294,12 +294,108 @@ export async function unstageFile(scope: ReviewScope, status: ReviewStatus, targ
   await restoreStaged(repoRoot, targetFromStatus(file, 'staged'));
 }
 
+interface RawDiffEntry { oldMode: string; newMode: string; oldOid: string; newOid: string; status: string }
+
+function parseRawDiffEntries(stdout: string) {
+  const entries = new Map<string, RawDiffEntry>();
+  const parts = stdout.split('\0');
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const meta = parts[i];
+    const filePath = parts[i + 1];
+    if (!meta?.startsWith(':') || !filePath) continue;
+    const [oldMode, newMode, oldOid, newOid, status] = meta.slice(1).split(' ');
+    if (oldMode && newMode && oldOid && newOid && status) {
+      entries.set(filePath, { oldMode, newMode, oldOid, newOid, status });
+    }
+  }
+  return entries;
+}
+
+function isIntentToAddEntry(entry: RawDiffEntry | undefined): boolean {
+  return Boolean(
+    entry && entry.status === 'A' && entry.oldMode === '000000' && entry.newMode !== '000000'
+    && entry.newMode !== '160000' && /^0+$/.test(entry.oldOid) && /^0+$/.test(entry.newOid),
+  );
+}
+
+async function assertParentsNotOccupied(root: string, gitPath: string): Promise<void> {
+  let current = root;
+  for (const part of gitPath.split('/').slice(0, -1)) {
+    current = path.join(current, part);
+    const stat = await fs.lstat(current, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (!stat) return;
+    if (!stat.isDirectory()) {
+      throw new GitReviewStageError(`refusing to overwrite existing file at ${path.relative(root, current)}`, undefined, 'stale');
+    }
+  }
+}
+
+async function discardIntentToAddRename(repoRoot: string, file: FileStatus): Promise<void> {
+  const oldPath = file.oldPath;
+  if (!oldPath || oldPath === file.path || file.isSubmodule) {
+    throw new GitReviewStageError('diff is stale; refresh and retry', undefined, 'stale');
+  }
+  const root = await fs.realpath(repoRoot);
+  const oldAbs = toRepoFsPath(root, oldPath);
+  const newAbs = toRepoFsPath(root, file.path);
+  await assertParentsNotOccupied(root, oldPath);
+  const oldStat = await fs.lstat(oldAbs, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  });
+  if (oldStat) {
+    throw new GitReviewStageError(`refusing to overwrite existing file at ${oldPath}`, undefined, 'stale');
+  }
+  const newStat = await fs.lstat(newAbs, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === 'ENOENT') throw new GitReviewStageError('diff is stale; refresh and retry', undefined, 'stale');
+    throw err;
+  });
+  if (!newStat.isFile() && !newStat.isSymbolicLink()) {
+    throw new GitReviewStageError('refusing to discard a non-file');
+  }
+  const diffArgs = ['diff', '--raw', '-z', '--no-renames', '--no-ext-diff', '--'];
+  const rawDiff = await runGit([...diffArgs, literalPathspec(oldPath), literalPathspec(file.path)], { cwd: repoRoot });
+  const entries = parseRawDiffEntries(rawDiff.stdout);
+  const oldEntry = entries.get(oldPath);
+  const isZero = (oid: string) => /^0+$/.test(oid);
+  const oldValid = Boolean(
+    oldEntry && oldEntry.status === 'D' && oldEntry.oldMode !== '000000' && oldEntry.oldMode !== '160000'
+    && oldEntry.newMode === '000000' && !isZero(oldEntry.oldOid) && isZero(oldEntry.newOid),
+  );
+  if (!oldValid || !isIntentToAddEntry(entries.get(file.path))) {
+    throw new GitReviewStageError('diff is stale; refresh and retry', undefined, 'stale');
+  }
+  await runGit(['restore', '--worktree', '--', literalPathspec(oldPath)], { cwd: repoRoot });
+  const verify = parseRawDiffEntries(
+    (await runGit([...diffArgs, literalPathspec(oldPath), literalPathspec(file.path)], { cwd: repoRoot })).stdout,
+  );
+  const restoredStat = await fs.lstat(oldAbs, { bigint: true }).catch(() => null);
+  if (verify.has(oldPath) || !restoredStat) {
+    throw new GitReviewStageError(`failed to verify restored file at ${oldPath}`);
+  }
+  if (!isIntentToAddEntry(verify.get(file.path))) {
+    throw new GitReviewStageError('diff is stale; refresh and retry', undefined, 'stale');
+  }
+  await discardUntracked(repoRoot, file.path);
+  const staged = await runGit([diffArgs[0]!, '--cached', ...diffArgs.slice(1), literalPathspec(file.path)], { cwd: repoRoot });
+  if ([...parseRawDiffEntries(staged.stdout).values()].some((entry) => entry.newMode !== '000000')) return;
+  await runGit(['rm', '--cached', '--ignore-unmatch', '-q', '--', literalPathspec(file.path)], { cwd: repoRoot });
+}
+
 export async function discardFile(scope: ReviewScope, status: ReviewStatus, target: ReviewFileTarget): Promise<void> {
   const repoRoot = assertWritable(scope, status);
   const file = assertFreshFileTarget(status, 'unstaged', target);
 
   if (file.isUntracked) {
     await discardUntracked(repoRoot, file.path);
+    return;
+  }
+
+  if (file.worktreeStatus === 'renamed') {
+    await discardIntentToAddRename(repoRoot, file);
     return;
   }
 
